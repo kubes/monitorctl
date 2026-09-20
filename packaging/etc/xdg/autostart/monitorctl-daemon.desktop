@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=Monitor Control daemon
-Exec=/usr/bin/monitorctl --daemon
+Name=Monitor Control tray
+Exec=/usr/bin/monitorctl --tray
 Terminal=false
 NoDisplay=true
 X-GNOME-Autostart-Delay=5

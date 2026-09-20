@@ -10,15 +10,22 @@ only how the pixels are encoded.
 ## Install
 
 ```bash
-sudo dpkg -i monitorctl_1.1.0_all.deb
+sudo dpkg -i monitorctl_1.2.0_all.deb
 ```
 
 Dependencies (`python3-gi`, `gir1.2-gtk-3.0`, `python3-xlib`, `ddcutil`) come
-from the archive; `sudo apt-get -f install` pulls any that are missing.
+from the archive (`gir1.2-xapp-1.0` too, for the tray icon);
+`sudo apt-get -f install` pulls any that are missing.
 
 ## Usage
 
-Launch **Monitor Control** from the menu, or run `monitorctl`.
+A tray icon sits in the panel from login onward. Its menu carries brightness,
+dim and warmth sliders, a night shift item, **Monitor Control…** for the full
+window, **Reset** and **Quit**. Scrolling on the icon moves hardware brightness
+in steps of 5.
+
+For the full window, launch **Monitor Control** from the menu, or run
+`monitorctl`.
 
 | Control | Range | What it does |
 | --- | --- | --- |
@@ -37,8 +44,9 @@ Command line:
 
 ```bash
 monitorctl            # UI
+monitorctl --tray     # tray icon, restore at start, watch for display changes
 monitorctl --restore  # apply saved settings once and exit
-monitorctl --daemon   # restore, then re-apply on display configuration changes
+monitorctl --daemon   # restore and watch, without a tray icon
 monitorctl --toggle-night  # flip night shift and exit
 ```
 
@@ -52,24 +60,28 @@ from a shell:
 gsettings set org.cinnamon.desktop.keybindings.custom-keybinding:/org/cinnamon/desktop/keybindings/custom-keybindings/custom1/ binding "['<Primary><Alt>n']"
 ```
 
-The hotkey writes the config and applies the ramp directly. A UI window that is
-already open will not move its switch to match until reopened.
+The hotkey writes the config and applies the ramp directly. The tray menu and
+an open window track each other, but neither follows the hotkey until reopened,
+since it runs in its own process.
 
 ## Persistence
 
 Settings are saved per output to `~/.config/monitorctl/config.json` as you move
-each slider. `/etc/xdg/autostart/monitorctl-daemon.desktop` starts the daemon 5
+each slider. `/etc/xdg/autostart/monitorctl-daemon.desktop` starts the tray 5
 seconds after login, which restores the ramps and the DDC values, then watches
 for RandR events and re-applies the ramps after a hotplug, mode change or
-rotation.
+rotation. `--daemon` does the same without an icon, for a session with no
+panel.
 
 Start it in the current session without logging out:
 
 ```bash
-setsid monitorctl --daemon &
+setsid monitorctl --tray &
 ```
 
-Only one daemon runs at a time, guarded by `~/.config/monitorctl/daemon.lock`.
+Only one watcher runs at a time, guarded by
+`~/.config/monitorctl/daemon.lock`. A second tray still shows its icon and
+controls, it just leaves the watching to the first.
 
 ## Limits
 

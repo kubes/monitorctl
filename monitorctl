@@ -5,14 +5,16 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import gi
 
 gi.require_version('Gtk', '3.0')
-from gi.repository import GLib, Gtk  # noqa: E402
+gi.require_version('XApp', '1.0')
+from gi.repository import GLib, Gtk, XApp  # noqa: E402
 from Xlib import display as xdisplay  # noqa: E402
 from Xlib.ext import randr  # noqa: E402
 
@@ -25,9 +27,9 @@ DEFAULTS = {
     'temperature': DAY_TEMPERATURE,
     'night_temperature': 3400,
     'night_mode': False,
-    'hardware_brightness': None,
-    'contrast': None,
 }
+RAMP_KEYS = ('gamma', 'software_brightness', 'temperature',
+             'night_temperature', 'night_mode')
 
 _BLACKBODY = {
     1000: (1.0000, 0.1834, 0.0000), 1500: (1.0000, 0.3554, 0.0000),
@@ -207,7 +209,7 @@ def settings_for(settings: Dict[str, Dict], name: str) -> Dict:
     return values
 
 
-def apply_gamma_settings(gamma: 'GammaControl') -> None:
+def apply_gamma_settings(gamma: GammaControl) -> None:
     """Applies the saved ramp settings to every connected output.
 
     Args:
@@ -255,31 +257,32 @@ def toggle_night() -> int:
         values['night_mode'] = active
         values['temperature'] = (values['night_temperature'] if active
                                  else DAY_TEMPERATURE)
-        settings.setdefault(name, {}).update({
-            key: values[key] for key in
-            ('gamma', 'software_brightness', 'temperature',
-             'night_temperature', 'night_mode')})
+        settings.setdefault(name, {}).update(
+            {key: values[key] for key in RAMP_KEYS})
         gamma.apply(name, values['gamma'], values['software_brightness'],
                     values['temperature'])
     save_settings(settings)
     return 0
 
 
-def daemon() -> int:
-    """Re-applies the saved ramps whenever the display configuration changes.
-
-    Returns:
-        A process exit status.
-    """
+def take_lock() -> Optional[object]:
+    """Takes the single-instance lock, or returns None if another holds it."""
     import fcntl
     os.makedirs(os.path.dirname(LOCK_PATH), exist_ok=True)
     lock = open(LOCK_PATH, 'w', encoding='utf-8')
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        return 0
-    restore()
-    gamma = GammaControl()
+        return None
+    return lock
+
+
+def watch_randr(on_change: Callable[[], None]) -> None:
+    """Calls on_change once the display configuration settles after a change.
+
+    Args:
+        on_change: Callback invoked after each burst of RandR events.
+    """
     display = xdisplay.Display()
     root = display.screen().root
     root.xrandr_select_input(randr.RRScreenChangeNotifyMask
@@ -291,69 +294,207 @@ def daemon() -> int:
         while display.pending_events():
             display.next_event()
         time.sleep(1.0)
-        apply_gamma_settings(gamma)
+        on_change()
+
+
+def daemon() -> int:
+    """Re-applies the saved ramps whenever the display configuration changes.
+
+    Returns:
+        A process exit status.
+    """
+    lock = take_lock()
+    if lock is None:
+        return 0
+    restore()
+    gamma = GammaControl()
+    watch_randr(lambda: apply_gamma_settings(gamma))
+    return 0
+
+
+class Controller:
+    """Current settings for the selected monitor, shared by the views."""
+
+    def __init__(self) -> None:
+        self.settings = load_settings()
+        self.gamma = GammaControl()
+        self.outputs = self.gamma.outputs()
+        self.monitors = DdcMonitor.detect()
+        self.output = self.outputs[0] if self.outputs else None
+        self.monitor = self.monitors[0] if self.monitors else None
+        self.values = settings_for(self.settings, self.output or '')
+        self._listeners: List[Callable[[], None]] = []
+
+    def add_listener(self, callback: Callable[[], None]) -> None:
+        """Registers a view to refresh when another view changes a value."""
+        self._listeners.append(callback)
+
+    def _notify(self) -> None:
+        for callback in self._listeners:
+            callback()
+
+    def select_output(self, name: str) -> None:
+        """Switches the controls to another output."""
+        self.output = name
+        self.values = settings_for(self.settings, name)
+        self.apply()
+        self._notify()
+
+    def ddc_values(self) -> Dict[str, int]:
+        """Returns the monitor's brightness and contrast, read over DDC/CI."""
+        if self.monitor is None:
+            return {'brightness': 50, 'contrast': 50}
+        saved = self.settings.get('ddc', {}).get(self.monitor.label, {})
+        result = {}
+        for vcp, key in (('10', 'brightness'), ('12', 'contrast')):
+            live = self.monitor.get(vcp)
+            result[key] = live if live is not None else saved.get(key, 50)
+        return result
+
+    def set_ddc(self, key: str, value: int) -> None:
+        """Sends a brightness or contrast value to the monitor and saves it."""
+        if self.monitor is None:
+            return
+        self.monitor.set({'brightness': '10', 'contrast': '12'}[key], value)
+        entry = self.settings.setdefault('ddc', {}).setdefault(
+            self.monitor.label, {})
+        entry[key] = value
+        save_settings(self.settings)
+
+    def set_ramp(self, key: str, value: float) -> None:
+        """Sets one of the ramp values, then applies and saves it."""
+        self.values[key] = value
+        if key == 'temperature' and self.values['night_mode']:
+            self.values['night_temperature'] = value
+        self.apply()
+        self.store()
+        self._notify()
+
+    def set_night(self, active: bool) -> None:
+        """Turns night shift on or off and moves the temperature to match."""
+        self.values['night_mode'] = active
+        self.values['temperature'] = (self.values['night_temperature'] if active
+                                      else DAY_TEMPERATURE)
+        self.apply()
+        self.store()
+        self._notify()
+
+    def reset(self) -> None:
+        """Returns every ramp value to neutral, leaving the DDC values alone."""
+        self.values.update(DEFAULTS)
+        self.apply()
+        self.store()
+        self._notify()
+
+    def apply(self) -> None:
+        """Writes the current ramp values to the selected output."""
+        if self.output is None:
+            return
+        self.gamma.apply(self.output, self.values['gamma'],
+                         self.values['software_brightness'],
+                         self.values['temperature'])
+
+    def reapply_saved(self) -> None:
+        """Reloads the config and applies it, after a configuration change."""
+        self.settings = load_settings()
+        if self.output is not None:
+            self.values = settings_for(self.settings, self.output)
+        apply_gamma_settings(self.gamma)
+        self._notify()
+
+    def store(self) -> None:
+        """Saves the ramp values of the selected output."""
+        if self.output is None:
+            return
+        self.settings.setdefault(self.output, {}).update(
+            {key: self.values[key] for key in RAMP_KEYS})
+        save_settings(self.settings)
+
+
+def add_slider(box: Gtk.Box, text: str, low: float, high: float, step: float,
+               value: float, handler: Callable[[Gtk.Scale], None],
+               sensitive: bool = True) -> Gtk.Scale:
+    """Packs a labelled slider into a box and returns the slider.
+
+    Args:
+        box: Container to pack the label and slider into.
+        text: Label shown above the slider.
+        low: Lowest value.
+        high: Highest value.
+        step: Step between values.
+        value: Starting value.
+        handler: Called with the slider on every change.
+        sensitive: False greys the slider out.
+
+    Returns:
+        The slider widget.
+    """
+    box.pack_start(Gtk.Label(label=text, xalign=0), False, False, 0)
+    scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, low, high, step)
+    scale.set_value(value)
+    scale.set_digits(0 if step >= 1 else 2)
+    scale.set_sensitive(sensitive)
+    scale.connect('value-changed', handler)
+    box.pack_start(scale, False, False, 0)
+    return scale
 
 
 class MonitorWindow(Gtk.Window):
     """Main window with one slider per adjustable property."""
 
-    def __init__(self) -> None:
+    def __init__(self, controller: Controller) -> None:
         super().__init__(title='Monitor Control')
         self.set_border_width(16)
         self.set_default_size(460, 0)
-        self._settings = load_settings()
-        self._gamma = GammaControl()
-        self._outputs = self._gamma.outputs()
-        self._monitors = DdcMonitor.detect()
-        self._output = self._outputs[0] if self._outputs else None
-        self._monitor = self._monitors[0] if self._monitors else None
-        self._values = settings_for(self._settings, self._output or '')
+        self._controller = controller
         self._loading = True
         self._build()
         self._loading = False
-        self._apply_gamma()
+        controller.add_listener(self.refresh)
+        controller.apply()
 
     def _build(self) -> None:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self.add(box)
+        controller = self._controller
 
-        if len(self._outputs) > 1:
+        if len(controller.outputs) > 1:
             chooser = Gtk.ComboBoxText()
-            for name in self._outputs:
+            for name in controller.outputs:
                 chooser.append_text(name)
-            chooser.set_active(0)
+            chooser.set_active(controller.outputs.index(controller.output))
             chooser.connect('changed', self._on_output_changed)
             box.pack_start(chooser, False, False, 0)
 
-        ddc = self._ddc_values()
-        self._hardware = self._add_slider(
-            box, 'Hardware brightness', 0, 100, 1,
-            ddc.get('brightness', 50), self._on_hardware,
-            sensitive=self._monitor is not None)
-        self._contrast = self._add_slider(
-            box, 'Contrast', 0, 100, 1, ddc.get('contrast', 50),
-            self._on_contrast, sensitive=self._monitor is not None)
-        if self._monitor is None:
+        has_ddc = controller.monitor is not None
+        ddc = controller.ddc_values()
+        self._hardware = add_slider(box, 'Hardware brightness', 0, 100, 1,
+                                    ddc['brightness'], self._on_hardware,
+                                    sensitive=has_ddc)
+        self._contrast = add_slider(box, 'Contrast', 0, 100, 1, ddc['contrast'],
+                                    self._on_contrast, sensitive=has_ddc)
+        if not has_ddc:
             label = Gtk.Label(label='No DDC/CI monitor detected', xalign=0)
             label.get_style_context().add_class('dim-label')
             box.pack_start(label, False, False, 0)
 
-        self._software = self._add_slider(
-            box, 'Software brightness', 0.2, 1.0, 0.01,
-            self._values['software_brightness'], self._on_software)
-        self._gamma_scale = self._add_slider(
-            box, 'Gamma', 0.4, 2.5, 0.01, self._values['gamma'],
-            self._on_gamma)
-        self._temperature = self._add_slider(
-            box, 'Colour temperature (K)', 1500, DAY_TEMPERATURE, 50,
-            self._values['temperature'], self._on_temperature)
+        values = controller.values
+        self._software = add_slider(box, 'Software brightness', 0.2, 1.0, 0.01,
+                                    values['software_brightness'],
+                                    self._on_software)
+        self._gamma = add_slider(box, 'Gamma', 0.4, 2.5, 0.01, values['gamma'],
+                                 self._on_gamma)
+        self._temperature = add_slider(box, 'Colour temperature (K)', 1500,
+                                       DAY_TEMPERATURE, 50,
+                                       values['temperature'],
+                                       self._on_temperature)
 
         self._night = Gtk.Switch(halign=Gtk.Align.END)
-        self._night.set_active(bool(self._values['night_mode']))
+        self._night.set_active(bool(values['night_mode']))
         self._night.connect('notify::active', self._on_night)
         night_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        night_row.pack_start(Gtk.Label(label='Night shift', xalign=0),
-                             True, True, 0)
+        night_row.pack_start(Gtk.Label(label='Night shift', xalign=0), True,
+                             True, 0)
         night_row.pack_start(self._night, False, False, 0)
         box.pack_start(night_row, False, False, 4)
 
@@ -364,138 +505,194 @@ class MonitorWindow(Gtk.Window):
         buttons.pack_start(reset, False, False, 0)
         box.pack_start(buttons, False, False, 4)
 
-    def _add_slider(self, box: Gtk.Box, text: str, low: float, high: float,
-                    step: float, value: float, handler,
-                    sensitive: bool = True) -> Gtk.Scale:
-        box.pack_start(Gtk.Label(label=text, xalign=0), False, False, 0)
-        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, low, high,
-                                         step)
-        scale.set_value(value)
-        scale.set_digits(0 if step >= 1 else 2)
-        scale.set_sensitive(sensitive)
-        scale.connect('value-changed', handler)
-        box.pack_start(scale, False, False, 0)
-        return scale
-
-    def _ddc_values(self) -> Dict[str, int]:
-        if self._monitor is None:
-            return {}
-        saved = self._settings.get('ddc', {}).get(self._monitor.label, {})
-        brightness = self._monitor.get('10')
-        contrast = self._monitor.get('12')
-        return {
-            'brightness': brightness if brightness is not None
-                          else saved.get('brightness', 50),
-            'contrast': contrast if contrast is not None
-                        else saved.get('contrast', 50),
-        }
-
-    def _apply_gamma(self) -> None:
-        if self._output is None:
-            return
-        self._gamma.apply(self._output, self._values['gamma'],
-                          self._values['software_brightness'],
-                          self._values['temperature'])
-
-    def _store(self) -> None:
-        if self._output is not None:
-            self._settings.setdefault(self._output, {}).update({
-                'gamma': self._values['gamma'],
-                'software_brightness': self._values['software_brightness'],
-                'temperature': self._values['temperature'],
-                'night_temperature': self._values['night_temperature'],
-                'night_mode': self._values['night_mode'],
-            })
-        save_settings(self._settings)
-
-    def _store_ddc(self, key: str, value: int) -> None:
-        if self._monitor is None:
-            return
-        entry = self._settings.setdefault('ddc', {}).setdefault(
-            self._monitor.label, {})
-        entry[key] = value
-        save_settings(self._settings)
+    def refresh(self) -> None:
+        """Moves the widgets to the controller's current values."""
+        values = self._controller.values
+        self._loading = True
+        self._software.set_value(values['software_brightness'])
+        self._gamma.set_value(values['gamma'])
+        self._temperature.set_value(values['temperature'])
+        self._night.set_active(bool(values['night_mode']))
+        self._loading = False
 
     def _on_output_changed(self, combo: Gtk.ComboBoxText) -> None:
-        self._output = combo.get_active_text()
-        self._values = settings_for(self._settings, self._output)
-        self._loading = True
-        self._software.set_value(self._values['software_brightness'])
-        self._gamma_scale.set_value(self._values['gamma'])
-        self._temperature.set_value(self._values['temperature'])
-        self._night.set_active(bool(self._values['night_mode']))
-        self._loading = False
-        self._apply_gamma()
+        self._controller.select_output(combo.get_active_text())
 
     def _on_hardware(self, scale: Gtk.Scale) -> None:
-        value = int(scale.get_value())
-        if self._monitor is not None:
-            self._monitor.set('10', value)
-            self._store_ddc('brightness', value)
+        if not self._loading:
+            self._controller.set_ddc('brightness', int(scale.get_value()))
 
     def _on_contrast(self, scale: Gtk.Scale) -> None:
-        value = int(scale.get_value())
-        if self._monitor is not None:
-            self._monitor.set('12', value)
-            self._store_ddc('contrast', value)
+        if not self._loading:
+            self._controller.set_ddc('contrast', int(scale.get_value()))
 
     def _on_software(self, scale: Gtk.Scale) -> None:
-        self._values['software_brightness'] = scale.get_value()
-        self._apply_gamma()
-        self._store()
+        if not self._loading:
+            self._controller.set_ramp('software_brightness', scale.get_value())
 
     def _on_gamma(self, scale: Gtk.Scale) -> None:
-        self._values['gamma'] = scale.get_value()
-        self._apply_gamma()
-        self._store()
+        if not self._loading:
+            self._controller.set_ramp('gamma', scale.get_value())
 
     def _on_temperature(self, scale: Gtk.Scale) -> None:
-        if self._loading:
-            return
-        self._values['temperature'] = scale.get_value()
-        if self._values['night_mode']:
-            self._values['night_temperature'] = scale.get_value()
-        self._apply_gamma()
-        self._store()
+        if not self._loading:
+            self._controller.set_ramp('temperature', scale.get_value())
 
     def _on_night(self, switch: Gtk.Switch, _param) -> None:
-        self._values['night_mode'] = switch.get_active()
-        target = (self._values['night_temperature'] if switch.get_active()
-                  else DAY_TEMPERATURE)
-        self._values['temperature'] = target
-        self._loading = True
-        self._temperature.set_value(target)
-        self._loading = False
-        self._apply_gamma()
-        self._store()
+        if not self._loading:
+            self._controller.set_night(switch.get_active())
 
     def _on_reset(self, _button: Gtk.Button) -> None:
-        self._loading = True
-        self._night.set_active(False)
-        self._software.set_value(DEFAULTS['software_brightness'])
-        self._gamma_scale.set_value(DEFAULTS['gamma'])
-        self._temperature.set_value(DAY_TEMPERATURE)
+        self._controller.reset()
+
+
+class TrayIcon:
+    """Panel icon whose menu carries the sliders and the night shift toggle."""
+
+    def __init__(self, controller: Controller) -> None:
+        self._controller = controller
+        self._window: Optional[MonitorWindow] = None
         self._loading = False
-        self._values.update({
-            'gamma': DEFAULTS['gamma'],
-            'software_brightness': DEFAULTS['software_brightness'],
-            'temperature': DAY_TEMPERATURE,
-            'night_mode': False,
-        })
-        self._apply_gamma()
-        self._store()
+        self._icon = XApp.StatusIcon()
+        self._icon.set_name('monitorctl')
+        self._icon.set_icon_name('display-brightness-symbolic')
+        self._icon.connect('scroll-event', self._on_scroll)
+        self._build_menu()
+        self._update_tooltip()
+        self._icon.set_visible(True)
+        controller.add_listener(self.refresh)
+
+    def _build_menu(self) -> None:
+        menu = Gtk.Menu()
+        has_ddc = self._controller.monitor is not None
+        ddc = self._controller.ddc_values()
+        values = self._controller.values
+
+        self._hardware = self._slider_item(
+            menu, 'Brightness', 0, 100, 1, ddc['brightness'],
+            lambda scale: self._controller.set_ddc(
+                'brightness', int(scale.get_value())),
+            sensitive=has_ddc)
+        self._software = self._slider_item(
+            menu, 'Dim', 0.2, 1.0, 0.01, values['software_brightness'],
+            lambda scale: self._controller.set_ramp(
+                'software_brightness', scale.get_value()))
+        self._temperature = self._slider_item(
+            menu, 'Warmth (K)', 1500, DAY_TEMPERATURE, 50,
+            values['temperature'],
+            lambda scale: self._controller.set_ramp(
+                'temperature', scale.get_value()))
+
+        menu.append(Gtk.SeparatorMenuItem())
+        self._night = Gtk.CheckMenuItem(label='Night shift')
+        self._night.set_active(bool(values['night_mode']))
+        self._night.connect('toggled', self._on_night)
+        menu.append(self._night)
+
+        settings = Gtk.MenuItem(label='Monitor Control…')
+        settings.connect('activate', self._on_open)
+        menu.append(settings)
+        reset = Gtk.MenuItem(label='Reset')
+        reset.connect('activate', lambda _item: self._controller.reset())
+        menu.append(reset)
+        menu.append(Gtk.SeparatorMenuItem())
+        quit_item = Gtk.MenuItem(label='Quit')
+        quit_item.connect('activate', lambda _item: Gtk.main_quit())
+        menu.append(quit_item)
+
+        menu.show_all()
+        self._icon.set_primary_menu(menu)
+        self._icon.set_secondary_menu(menu)
+
+    def _slider_item(self, menu: Gtk.Menu, text: str, low: float, high: float,
+                     step: float, value: float,
+                     handler: Callable[[Gtk.Scale], None],
+                     sensitive: bool = True) -> Gtk.Scale:
+        item = Gtk.MenuItem()
+        item.set_reserve_indicator(False)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        scale = add_slider(box, text, low, high, step, value,
+                           lambda widget: self._forward(widget, handler),
+                           sensitive)
+        scale.set_size_request(220, -1)
+        scale.set_draw_value(False)
+        item.add(box)
+        menu.append(item)
+        return scale
+
+    def _forward(self, scale: Gtk.Scale,
+                 handler: Callable[[Gtk.Scale], None]) -> None:
+        if not self._loading:
+            handler(scale)
+            self._update_tooltip()
+
+    def _update_tooltip(self) -> None:
+        values = self._controller.values
+        night = 'on' if values['night_mode'] else 'off'
+        self._icon.set_tooltip_text(
+            'Monitor Control\nDim %d%%, night shift %s'
+            % (round(values['software_brightness'] * 100), night))
+
+    def refresh(self) -> None:
+        """Moves the menu widgets to the controller's current values."""
+        values = self._controller.values
+        self._loading = True
+        self._software.set_value(values['software_brightness'])
+        self._temperature.set_value(values['temperature'])
+        self._night.set_active(bool(values['night_mode']))
+        self._loading = False
+        self._update_tooltip()
+
+    def _on_night(self, item: Gtk.CheckMenuItem) -> None:
+        if not self._loading:
+            self._controller.set_night(item.get_active())
+
+    def _on_scroll(self, _icon, _amount: int, direction, _time: int) -> None:
+        if self._controller.monitor is None:
+            return
+        step = 5 if direction == XApp.ScrollDirection.UP else -5
+        value = min(max(int(self._hardware.get_value()) + step, 0), 100)
+        self._hardware.set_value(value)
+
+    def _on_open(self, _item: Gtk.MenuItem) -> None:
+        if self._window is None:
+            self._window = MonitorWindow(self._controller)
+            self._window.connect('destroy', self._on_window_closed)
+            self._window.show_all()
+        else:
+            self._window.present()
+
+    def _on_window_closed(self, _window: Gtk.Window) -> None:
+        self._window = None
+
+
+def tray() -> int:
+    """Runs the panel icon, restoring settings and watching for RandR changes.
+
+    Returns:
+        A process exit status.
+    """
+    lock = take_lock()
+    restore()
+    controller = Controller()
+    TrayIcon(controller)
+    if lock is not None:
+        threading.Thread(
+            target=watch_randr,
+            args=(lambda: GLib.idle_add(controller.reapply_saved),),
+            daemon=True).start()
+    Gtk.main()
+    return 0
 
 
 def main() -> int:
-    """Runs the UI, or one of --restore, --daemon and --toggle-night."""
-    import sys
-    if '--restore' in sys.argv:
-        return restore()
-    if '--daemon' in sys.argv:
-        return daemon()
-    if '--toggle-night' in sys.argv:
-        return toggle_night()
-    window = MonitorWindow()
+    """Runs the UI, or one of --restore, --daemon, --tray, --toggle-night."""
+    modes = {'--restore': restore, '--daemon': daemon, '--tray': tray,
+             '--toggle-night': toggle_night}
+    for flag, mode in modes.items():
+        if flag in sys.argv:
+            return mode()
+    window = MonitorWindow(Controller())
     window.connect('destroy', Gtk.main_quit)
     window.show_all()
     Gtk.main()
