@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Monitor Control
+Comment=Brightness, contrast, gamma and night shift
+Exec=/usr/bin/monitorctl
+Icon=preferences-desktop-display
+Terminal=false
+Categories=Settings;HardwareSettings;

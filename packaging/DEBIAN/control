@@ -1,0 +1,11 @@
+Package: monitorctl
+Version: 1.1.0
+Section: utils
+Priority: optional
+Architecture: all
+Depends: python3, python3-gi, gir1.2-gtk-3.0, python3-xlib, ddcutil
+Maintainer: Dennis <dennis@igfoo.com>
+Description: Monitor brightness, contrast, gamma and night shift control
+ GTK front end for DDC/CI hardware brightness and contrast, plus X11 gamma,
+ software brightness and colour temperature. Settings are saved per output and
+ re-applied at login and after display configuration changes.

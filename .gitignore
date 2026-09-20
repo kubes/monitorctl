@@ -1,0 +1,10 @@
+*.deb
+packaging/usr/bin/monitorctl
+__pycache__/
+*.py[cod]
+*.swp
+*~
+.venv/
+.idea/
+.vscode/
+.DS_Store
