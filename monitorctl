@@ -12,9 +12,10 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import gi
 
+gi.require_version('Gdk', '3.0')
 gi.require_version('Gtk', '3.0')
 gi.require_version('XApp', '1.0')
-from gi.repository import Gio, GLib, Gtk, XApp  # noqa: E402
+from gi.repository import Gdk, Gio, GLib, Gtk, XApp  # noqa: E402
 from Xlib import display as xdisplay  # noqa: E402
 from Xlib.ext import randr  # noqa: E402
 
@@ -464,81 +465,76 @@ def add_slider(box: Gtk.Box, text: str, low: float, high: float, step: float,
     return scale
 
 
-class MonitorWindow(Gtk.Window):
-    """Main window with one slider per adjustable property."""
+class ControlPanel(Gtk.Box):
+    """Every control for the selected monitor, shared by the window and tray."""
 
     def __init__(self, controller: Controller) -> None:
-        super().__init__(title='Monitor Control')
-        self.set_border_width(20)
-        self.set_default_size(480, 0)
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         self._controller = controller
         self._loading = True
         self._build()
         self._loading = False
         controller.add_listener(self.refresh)
-        controller.apply()
 
     def _build(self) -> None:
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        self.add(box)
         controller = self._controller
-
         if len(controller.outputs) > 1:
             chooser = Gtk.ComboBoxText()
             for name in controller.outputs:
                 chooser.append_text(name)
             chooser.set_active(controller.outputs.index(controller.output))
             chooser.connect('changed', self._on_output_changed)
-            box.pack_start(chooser, False, False, 0)
+            self.pack_start(chooser, False, False, 0)
 
         has_ddc = controller.monitor is not None
         ddc = controller.ddc_values()
-        self._hardware = add_slider(box, 'Hardware brightness', 0, 100, 1,
-                                    ddc['brightness'], self._on_hardware,
-                                    sensitive=has_ddc)
-        self._contrast = add_slider(box, 'Contrast', 0, 100, 1, ddc['contrast'],
-                                    self._on_contrast, sensitive=has_ddc)
+        self.hardware = add_slider(self, 'Hardware brightness', 0, 100, 1,
+                                   ddc['brightness'], self._on_hardware,
+                                   sensitive=has_ddc)
+        self.contrast = add_slider(self, 'Contrast', 0, 100, 1,
+                                   ddc['contrast'], self._on_contrast,
+                                   sensitive=has_ddc)
         if not has_ddc:
             label = Gtk.Label(label='No DDC/CI monitor detected', xalign=0)
             label.get_style_context().add_class('dim-label')
-            box.pack_start(label, False, False, 0)
+            self.pack_start(label, False, False, 0)
 
         values = controller.values
-        self._software = add_slider(box, 'Software brightness', 0.2, 1.0, 0.01,
-                                    values['software_brightness'],
-                                    self._on_software)
-        self._gamma = add_slider(box, 'Gamma', 0.4, 2.5, 0.01, values['gamma'],
-                                 self._on_gamma)
-        self._temperature = add_slider(box, 'Colour temperature (K)', 1500,
-                                       DAY_TEMPERATURE, 50,
-                                       values['temperature'],
-                                       self._on_temperature)
+        self.software = add_slider(self, 'Software brightness', 0.2, 1.0, 0.01,
+                                   values['software_brightness'],
+                                   self._on_software)
+        self.gamma = add_slider(self, 'Gamma', 0.4, 2.5, 0.01, values['gamma'],
+                                self._on_gamma)
+        self.temperature = add_slider(self, 'Colour temperature (K)', 1500,
+                                      DAY_TEMPERATURE, 50,
+                                      values['temperature'],
+                                      self._on_temperature)
 
-        self._night = Gtk.Switch(halign=Gtk.Align.END)
-        self._night.set_active(bool(values['night_mode']))
-        self._night.connect('notify::active', self._on_night)
+        self.night = Gtk.Switch(halign=Gtk.Align.END)
+        self.night.set_active(bool(values['night_mode']))
+        self.night.connect('notify::active', self._on_night)
         night_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         night_row.set_margin_top(6)
         night_row.pack_start(Gtk.Label(label='Night shift', xalign=0), True,
                              True, 0)
-        night_row.pack_start(self._night, False, False, 0)
-        box.pack_start(night_row, False, False, 8)
+        night_row.pack_start(self.night, False, False, 0)
+        self.pack_start(night_row, False, False, 8)
 
         buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8,
                           halign=Gtk.Align.END)
         reset = Gtk.Button(label='Reset')
-        reset.connect('clicked', self._on_reset)
+        reset.connect('clicked', lambda _button: self._controller.reset())
         buttons.pack_start(reset, False, False, 0)
-        box.pack_start(buttons, False, False, 4)
+        self.pack_start(buttons, False, False, 4)
 
     def refresh(self) -> None:
         """Moves the widgets to the controller's current values."""
         values = self._controller.values
         self._loading = True
-        self._software.set_value(values['software_brightness'])
-        self._gamma.set_value(values['gamma'])
-        self._temperature.set_value(values['temperature'])
-        self._night.set_active(bool(values['night_mode']))
+        self.software.set_value(values['software_brightness'])
+        self.gamma.set_value(values['gamma'])
+        self.temperature.set_value(values['temperature'])
+        self.night.set_active(bool(values['night_mode']))
         self._loading = False
 
     def _on_output_changed(self, combo: Gtk.ComboBoxText) -> None:
@@ -568,52 +564,89 @@ class MonitorWindow(Gtk.Window):
         if not self._loading:
             self._controller.set_night(switch.get_active())
 
-    def _on_reset(self, _button: Gtk.Button) -> None:
-        self._controller.reset()
+
+class MonitorWindow(Gtk.Window):
+    """Main window holding the control panel."""
+
+    def __init__(self, controller: Controller) -> None:
+        super().__init__(title='Monitor Control')
+        self.set_border_width(20)
+        self.set_default_size(480, 0)
+        self.panel = ControlPanel(controller)
+        self.add(self.panel)
+        controller.apply()
+
+
+class TrayPopup(Gtk.Window):
+    """Undecorated window of controls, shown next to the panel icon."""
+
+    def __init__(self, controller: Controller) -> None:
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.set_decorated(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_keep_above(True)
+        self.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+        self.set_border_width(16)
+        self.set_default_size(320, -1)
+        self.panel = ControlPanel(controller)
+        self.add(self.panel)
+        self.connect('focus-out-event', self._on_focus_out)
+        self.connect('key-press-event', self._on_key)
+        self.connect('delete-event', Gtk.Widget.hide_on_delete)
+
+    def toggle(self) -> None:
+        """Shows the popup beside the pointer, or hides it if already up."""
+        if self.get_visible():
+            self.hide()
+            return
+        self.show_all()
+        self._place()
+        self.present_with_time(Gtk.get_current_event_time())
+
+    def _place(self) -> None:
+        display = Gdk.Display.get_default()
+        _screen, x, y = display.get_default_seat().get_pointer().get_position()
+        area = display.get_monitor_at_point(x, y).get_workarea()
+        width, height = self.get_size()
+        left = min(max(x - width // 2, area.x + 4),
+                   area.x + area.width - width - 4)
+        top = (area.y + 4 if y < area.y + area.height // 2
+               else area.y + area.height - height - 4)
+        self.move(left, top)
+
+    def _on_focus_out(self, _window, _event) -> bool:
+        self.hide()
+        return False
+
+    def _on_key(self, _window, event) -> bool:
+        if event.keyval == Gdk.KEY_Escape:
+            self.hide()
+        return False
 
 
 class TrayIcon:
-    """Panel icon whose menu carries the sliders and the night shift toggle."""
+    """Panel icon that opens the controls and answers the scroll wheel."""
 
     def __init__(self, controller: Controller) -> None:
         self._controller = controller
-        self._loading = False
         self._icon = XApp.StatusIcon()
         self._icon.set_name('monitorctl')
         self._icon.set_icon_name('display-brightness-symbolic')
+        self._popup = TrayPopup(controller)
+        self._icon.connect('activate', self._on_activate)
         self._icon.connect('scroll-event', self._on_scroll)
-        self._build_menu()
+        self._icon.set_secondary_menu(self._build_menu())
         self._update_tooltip()
         self._icon.set_visible(True)
-        controller.add_listener(self.refresh)
+        controller.add_listener(self._update_tooltip)
 
-    def _build_menu(self) -> None:
+    def _build_menu(self) -> Gtk.Menu:
         menu = Gtk.Menu()
-        has_ddc = self._controller.monitor is not None
-        ddc = self._controller.ddc_values()
-        values = self._controller.values
-
-        self._hardware = self._slider_item(
-            menu, 'Brightness', 0, 100, 1, ddc['brightness'],
-            lambda scale: self._controller.set_ddc(
-                'brightness', int(scale.get_value())),
-            sensitive=has_ddc)
-        self._software = self._slider_item(
-            menu, 'Dim', 0.2, 1.0, 0.01, values['software_brightness'],
-            lambda scale: self._controller.set_ramp(
-                'software_brightness', scale.get_value()))
-        self._temperature = self._slider_item(
-            menu, 'Warmth (K)', 1500, DAY_TEMPERATURE, 50,
-            values['temperature'],
-            lambda scale: self._controller.set_ramp(
-                'temperature', scale.get_value()))
-
-        menu.append(Gtk.SeparatorMenuItem())
-        self._night = Gtk.CheckMenuItem(label='Night shift')
-        self._night.set_active(bool(values['night_mode']))
-        self._night.connect('toggled', self._on_night)
-        menu.append(self._night)
-
+        night = Gtk.MenuItem(label='Toggle night shift')
+        night.connect('activate', lambda _item: self._controller.set_night(
+            not self._controller.values['night_mode']))
+        menu.append(night)
         settings = Gtk.MenuItem(label='Monitor Control…')
         settings.connect('activate', self._on_open)
         menu.append(settings)
@@ -624,71 +657,32 @@ class TrayIcon:
         quit_item = Gtk.MenuItem(label='Quit')
         quit_item.connect('activate', lambda _item: Gtk.main_quit())
         menu.append(quit_item)
-
         menu.show_all()
-        self._icon.set_primary_menu(menu)
-        self._icon.set_secondary_menu(menu)
-
-    def _slider_item(self, menu: Gtk.Menu, text: str, low: float, high: float,
-                     step: float, value: float,
-                     handler: Callable[[Gtk.Scale], None],
-                     sensitive: bool = True) -> Gtk.Scale:
-        item = Gtk.MenuItem()
-        item.set_reserve_indicator(False)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        box.set_margin_start(12)
-        box.set_margin_end(12)
-        box.set_margin_top(4)
-        box.set_margin_bottom(4)
-        scale = add_slider(box, text, low, high, step, value,
-                           lambda widget: self._forward(widget, handler),
-                           sensitive)
-        scale.set_size_request(260, -1)
-        scale.set_draw_value(False)
-        item.add(box)
-        menu.append(item)
-        return scale
-
-    def _forward(self, scale: Gtk.Scale,
-                 handler: Callable[[Gtk.Scale], None]) -> None:
-        if not self._loading:
-            handler(scale)
-            self._update_tooltip()
+        return menu
 
     def _update_tooltip(self) -> None:
         values = self._controller.values
         night = 'on' if values['night_mode'] else 'off'
         self._icon.set_tooltip_text(
-            'Monitor Control\nDim %d%%, night shift %s'
+            'Monitor Control\nSoftware brightness %d%%, night shift %s'
             % (round(values['software_brightness'] * 100), night))
 
-    def refresh(self) -> None:
-        """Moves the menu widgets to the controller's current values."""
-        values = self._controller.values
-        self._loading = True
-        self._software.set_value(values['software_brightness'])
-        self._temperature.set_value(values['temperature'])
-        self._night.set_active(bool(values['night_mode']))
-        self._loading = False
-        self._update_tooltip()
-
-    def _on_night(self, item: Gtk.CheckMenuItem) -> None:
-        if not self._loading:
-            self._controller.set_night(item.get_active())
+    def _on_activate(self, _icon, _button: int, _time: int) -> None:
+        self._popup.toggle()
 
     def _on_scroll(self, _icon, _amount: int, direction, _time: int) -> None:
         if self._controller.monitor is None:
             return
         step = 5 if direction == XApp.ScrollDirection.UP else -5
-        value = min(max(int(self._hardware.get_value()) + step, 0), 100)
-        self._hardware.set_value(value)
+        scale = self._popup.panel.hardware
+        scale.set_value(min(max(int(scale.get_value()) + step, 0), 100))
 
     def _on_open(self, _item: Gtk.MenuItem) -> None:
         subprocess.Popen([os.path.abspath(sys.argv[0])])
 
 
 def match_panel_theme() -> None:
-    """Follows the desktop shell theme, so the menu matches the panel."""
+    """Follows the desktop shell theme, so the popup matches the panel."""
     try:
         name = subprocess.run(['gsettings', 'get', 'org.cinnamon.theme',
                                'name'], capture_output=True, text=True,

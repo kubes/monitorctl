@@ -10,7 +10,7 @@ only how the pixels are encoded.
 ## Install
 
 ```bash
-sudo dpkg -i monitorctl_1.3.0_all.deb
+sudo dpkg -i monitorctl_1.4.1_all.deb
 ```
 
 Dependencies (`python3-gi`, `gir1.2-gtk-3.0`, `python3-xlib`, `ddcutil`) come
@@ -19,12 +19,12 @@ from the archive (`gir1.2-xapp-1.0` too, for the tray icon);
 
 ## Usage
 
-A tray icon sits in the panel from login onward. Its menu carries brightness,
-dim and warmth sliders, a night shift item, **Monitor Control…** for the full
-window, **Reset** and **Quit**. Scrolling on the icon moves hardware brightness
-in steps of 5.
+A tray icon sits in the panel from login onward. Left click opens a popup with
+the same controls as the window, right click opens a menu with **Toggle night
+shift**, **Monitor Control…**, **Reset** and **Quit**, and scrolling on the icon
+moves hardware brightness in steps of 5.
 
-The menu follows the desktop shell theme, dark when the shell theme is dark, so
+The popup follows the desktop shell theme, dark when the shell theme is dark, so
 it matches the rest of the panel. The window keeps the ordinary application
 theme.
 
