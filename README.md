@@ -10,7 +10,7 @@ only how the pixels are encoded.
 ## Install
 
 ```bash
-sudo dpkg -i monitorctl_1.2.0_all.deb
+sudo dpkg -i monitorctl_1.3.0_all.deb
 ```
 
 Dependencies (`python3-gi`, `gir1.2-gtk-3.0`, `python3-xlib`, `ddcutil`) come
@@ -23,6 +23,10 @@ A tray icon sits in the panel from login onward. Its menu carries brightness,
 dim and warmth sliders, a night shift item, **Monitor Control…** for the full
 window, **Reset** and **Quit**. Scrolling on the icon moves hardware brightness
 in steps of 5.
+
+The menu follows the desktop shell theme, dark when the shell theme is dark, so
+it matches the rest of the panel. The window keeps the ordinary application
+theme.
 
 For the full window, launch **Monitor Control** from the menu, or run
 `monitorctl`.
@@ -60,9 +64,8 @@ from a shell:
 gsettings set org.cinnamon.desktop.keybindings.custom-keybinding:/org/cinnamon/desktop/keybindings/custom-keybindings/custom1/ binding "['<Primary><Alt>n']"
 ```
 
-The hotkey writes the config and applies the ramp directly. The tray menu and
-an open window track each other, but neither follows the hotkey until reopened,
-since it runs in its own process.
+The hotkey writes the config and applies the ramp directly. Every open tray and
+window watches the config file, so they follow along within a moment.
 
 ## Persistence
 
